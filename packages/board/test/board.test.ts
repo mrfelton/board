@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises'
 import { describe, expect, it, vi } from 'vitest'
 import { contract } from 'experimental-a2'
 import { createServer } from 'experimental-a2/server'
@@ -454,6 +455,48 @@ describe('events', () => {
       ['reaction.added', 'PR #1'],
     ])
     expect(body.events[1].actor).toMatchObject({ id: 'vercel:user:u_julian', name: 'u_julian' })
+  })
+
+  it('returns an empty events page after a fractional idle wait', async () => {
+    const { fetch } = testBoard()
+    const julian = caller(fetch, await personToken())
+    const { cursor } = (await julian('GET', '/events?channel=x')).body
+
+    const { status, body } = await julian('GET', `/events?channel=x&after=${cursor}&wait=0.0015`)
+    expect(status).toBe(200)
+    expect(body).toEqual({ events: [], cursor })
+  })
+
+  it('delivers an event after an idle server-sent stream poll', async () => {
+    // This deadline picks a millisecond duration that comes back fractional after conversion to seconds.
+    const { fetch } = testBoard({ streamMaxMs: 2011 })
+    const token = await personToken()
+    const julian = caller(fetch, token)
+    const controller = new AbortController()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const response = await fetch(new Request(`${BOARD_URL}/events?channel=x`, {
+        headers: { authorization: `Bearer ${token}`, accept: 'text/event-stream' },
+        signal: controller.signal,
+      }))
+      expect(response.headers.get('content-type')).toBe('text/event-stream')
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      expect(decoder.decode((await reader.read()).value)).toContain(': connected')
+      await setImmediate()
+
+      await julian('POST', '/messages', { channel: 'x', text: 'after idle' })
+      let text = ''
+      while (!text.includes('"text":"after idle"')) {
+        const { done, value } = await reader.read()
+        if (done) break
+        text += decoder.decode(value)
+      }
+      expect(text).toContain('"text":"after idle"')
+    } finally {
+      controller.abort()
+      vi.useRealTimers()
+    }
   })
 
   it('streams server-sent events from a cursor', async () => {

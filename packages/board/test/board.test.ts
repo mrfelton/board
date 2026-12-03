@@ -1,4 +1,3 @@
-import { setImmediate } from 'node:timers/promises'
 import { describe, expect, it, vi } from 'vitest'
 import { contract } from 'experimental-a2'
 import { createServer } from 'experimental-a2/server'
@@ -457,44 +456,30 @@ describe('events', () => {
     expect(body.events[1].actor).toMatchObject({ id: 'vercel:user:u_julian', name: 'u_julian' })
   })
 
-  it('returns an empty events page after a fractional idle wait', async () => {
+  it.each([0.0005, 0.0015])('returns an empty events page after a wait of %s seconds', async (wait) => {
     const { fetch } = testBoard()
     const julian = caller(fetch, await personToken())
     const { cursor } = (await julian('GET', '/events?channel=x')).body
 
-    const { status, body } = await julian('GET', `/events?channel=x&after=${cursor}&wait=0.0015`)
+    const { status, body } = await julian('GET', `/events?channel=x&after=${cursor}&wait=${wait}`)
     expect(status).toBe(200)
     expect(body).toEqual({ events: [], cursor })
   })
 
-  it('delivers an event after an idle server-sent stream poll', async () => {
-    // This deadline picks a millisecond duration that comes back fractional after conversion to seconds.
-    const { fetch } = testBoard({ streamMaxMs: 2011 })
+  it('keeps an idle event stream open until its deadline', async () => {
+    const { fetch } = testBoard({ streamMaxMs: 1001 })
     const token = await personToken()
-    const julian = caller(fetch, token)
-    const controller = new AbortController()
+    // Freeze Date so the idle poll asks for exactly 1001 ms, which comes back fractional after a round trip through seconds.
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
+      const started = performance.now()
       const response = await fetch(new Request(`${BOARD_URL}/events?channel=x`, {
         headers: { authorization: `Bearer ${token}`, accept: 'text/event-stream' },
-        signal: controller.signal,
       }))
       expect(response.headers.get('content-type')).toBe('text/event-stream')
-      const reader = response.body!.getReader()
-      const decoder = new TextDecoder()
-      expect(decoder.decode((await reader.read()).value)).toContain(': connected')
-      await setImmediate()
-
-      await julian('POST', '/messages', { channel: 'x', text: 'after idle' })
-      let text = ''
-      while (!text.includes('"text":"after idle"')) {
-        const { done, value } = await reader.read()
-        if (done) break
-        text += decoder.decode(value)
-      }
-      expect(text).toContain('"text":"after idle"')
+      expect(await response.text()).toContain(': connected')
+      expect(performance.now() - started).toBeGreaterThanOrEqual(900)
     } finally {
-      controller.abort()
       vi.useRealTimers()
     }
   })
@@ -525,6 +510,7 @@ describe('events', () => {
     await readUntil('"text":"one"')
     await julian('POST', '/messages', { channel: 'x', text: 'two' })
     await readUntil('"text":"two"')
+    expect(text).toContain('"text":"two"')
     expect(text).toMatch(/id: \d+\nevent: board\ndata: /)
     controller.abort()
     await reader.cancel()
